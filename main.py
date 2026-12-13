@@ -1,528 +1,292 @@
-#!/usr/bin/env python3
-"""
-Azure AI Search Custom Skill & Docling Batch Tester
-Handles production RAG chunking via FastAPI and local Dev batch testing.
-Optimized for memory efficiency, avoiding leaks by managing memory manually and cleaning up.
-"""
+"""Azure AI Search custom Web API skill. The API process never opens documents."""
 
 import asyncio
 import base64
-import gc
-import io
+import binascii
 import json
-import logging
 import os
+import re
+import secrets
+import signal
 import sys
-import time
-from contextlib import asynccontextmanager
+import tempfile
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-from typing import Any, Dict, List, Optional
 
-import httpx
-from docling_core.types.doc import DoclingDocument, PictureItem
-from fastapi import FastAPI, Header, HTTPException
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from pydantic import BaseModel, Field
-from pypdf import PdfReader
+from fastapi import FastAPI, HTTPException, Request
+from pydantic import BaseModel, Field, ValidationError
 
-# ====================== CONFIG & CONSTANTS ======================
-ENV = os.getenv("ENV", "prod").lower()
-
-DOCLING_URL = os.getenv("DOCLING_URL", "http://docling:5001").rstrip("/")
-DOCLING_API_KEY = os.getenv("DOCLING_API_KEY", "")
-WRAPPER_SECRET = os.getenv("WRAPPER_SECRET", "")
-DOCLING_TIMEOUT = min(
-    float(os.getenv("DOCLING_TIMEOUT", "220.0")), 220.0
-)  # Azure skill max is 230s
-
-CHUNK_TARGET = int(os.getenv("CHUNK_TARGET", "2000"))
+MAX_FILE = 200 * 1024 * 1024
+MAX_BODY = 268 * 1024 * 1024  # Allow base64 expansion plus Azure JSON fields.
+MAX_RECORDS = 8
+MAX_RESULT = 500_000
 CHUNK_MAX = int(os.getenv("CHUNK_MAX", "2000"))
 CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "500"))
-FAST_OCR_PAGE_THRESHOLD = int(os.getenv("FAST_OCR_PAGE_THRESHOLD", "20"))
-
-INPUT_DIR = Path(os.getenv("INPUT_DIR", "/data/docs/in"))
-OUTPUT_DIR = Path(os.getenv("OUTPUT_DIR", "/data/docs/out"))
-SUPPORTED_EXT = {".pdf", ".docx", ".xlsx", ".pptx", ".txt", ".html", ".md"}
-
-
-logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
-)
-logger = logging.getLogger("docling-rag-pipeline")
-
-
-# ====================== MODELS ======================
-class AzureSkillRecord(BaseModel):
-    recordId: str
-    data: Dict[str, Any] = Field(default_factory=dict)
-
-
-class AzureSkillRequest(BaseModel):
-    values: List[AzureSkillRecord]
+TESSDATA = Path(os.getenv("TESSDATA_PREFIX", "/opt/tessdata"))
+DOCUMENTS = Path(__file__).with_name("documents.py").resolve()
+EXTENSIONS = {
+    ".pdf",
+    ".docx",
+    ".xlsx",
+    ".pptx",
+    ".csv",
+    ".txt",
+    ".md",
+    ".html",
+    ".png",
+    ".jpeg",
+    ".jpg",
+    ".tif",
+    ".tiff",
+}
 
 
-class AzureSkillResponse(BaseModel):
-    values: List[Dict[str, Any]]
+class Record(BaseModel):
+    recordId: str = Field(min_length=1, max_length=1024)
+    data: dict = Field(default_factory=dict)
 
 
-# ====================== CORE LOGIC ======================
-def extract_file_bytes(file_data: Any) -> bytes:
-    """Extract binary data from Azure AI Search's file_data payload."""
-    if not file_data:
-        raise ValueError("Missing file_data")
-    if isinstance(file_data, str):
-        return base64.b64decode(file_data)
-    if isinstance(file_data, dict):
-        for key in ("$content", "data", "content", "base64"):
-            val = file_data.get(key)
-            if isinstance(val, str):
-                return base64.b64decode(val)
-    raise ValueError(f"Unsupported file_data format: {type(file_data)}")
+class Batch(BaseModel):
+    values: list[Record] = Field(max_length=MAX_RECORDS)
 
 
-def chunk_markdown_with_langchain(
-    markdown: str, metadata: dict
-) -> List[Dict[str, str]]:
-    """Chunk text for embedding. Metadata stored as separate index fields, not in chunk text."""
-    recursive_splitter = RecursiveCharacterTextSplitter(
-        chunk_size=CHUNK_MAX,
-        chunk_overlap=CHUNK_OVERLAP,
-        separators=[
-            "\n## ",  # markdown H2 headings
-            "\n### ",  # markdown H3 headings
-            "\n\n",  # paragraph breaks
-            "\n|",  # table row boundary (new!)
-            "\n",  # line breaks
-            ". ",  # sentences
-            " ",
-            "",  # fallback
-        ],
-        length_function=len,
-    )
-    chunks = recursive_splitter.split_text(markdown)
-    return [{"text": c} for c in chunks]
+class RecordError(Exception):
+    """Only predefined, document-independent messages may be sent to Azure."""
 
 
-def get_pdf_page_count(file_bytes: bytes) -> int:
-    """Get page count from PDF bytes without rendering. Returns 0 for non-PDFs."""
-    try:
-        reader = PdfReader(io.BytesIO(file_bytes))
-        return len(reader.pages)
-    except Exception:
-        return 0
+def validate_config():
+    if not (256 <= CHUNK_MAX <= 8192 and 0 <= CHUNK_OVERLAP <= CHUNK_MAX // 2):
+        raise RuntimeError("Invalid chunk limits")
+    for language in ("deu", "eng"):
+        if not (TESSDATA / f"{language}.traineddata").is_file():
+            raise RuntimeError("Missing German or English OCR data")
 
 
-def extract_text_with_pypdf(file_bytes: bytes, file_name: str) -> str:
-    """Fast text extraction using pypdf. Always returns text (may be empty for scanned PDFs)."""
-    try:
-        t0 = time.monotonic()
-        reader = PdfReader(io.BytesIO(file_bytes))
-        pages_text = []
-        for page in reader.pages:
-            text = page.extract_text()
-            if text:
-                pages_text.append(text.strip())
-        elapsed = time.monotonic() - t0
-        full_text = "\n\n".join(pages_text)
-        logger.info(
-            f"pypdf extraction | Chars: {len(full_text):,} | Pages: {len(reader.pages)} | Time: {elapsed:.1f}s | File: {file_name}"
+def decode_document(data):
+    field = data.pop("file_data", None)
+    if isinstance(field, dict):
+        field = next(
+            (
+                field[k]
+                for k in ("$content", "data", "content", "base64")
+                if isinstance(field.get(k), str)
+            ),
+            None,
         )
-        return full_text
-    except Exception as e:
-        logger.error(f"pypdf extraction failed | File: {file_name} | Error: {e}")
-        return ""
+    if not isinstance(field, str) or not field:
+        raise RecordError("Missing document content")
+    if len(field) > 4 * ((MAX_FILE + 2) // 3):
+        raise RecordError("Document exceeds the file limit")
+    try:
+        raw = base64.b64decode(field, validate=True)
+    except ValueError, binascii.Error:
+        raise RecordError("Invalid base64 document") from None
+    if not raw or len(raw) > MAX_FILE:
+        raise RecordError("Invalid document size")
+    return raw
 
 
-IMAGE_BEGIN_MARKER = "<image-content-ocr>"
-IMAGE_END_MARKER = "</image-content-ocr>"
-IMAGE_EMPTY_MARKER = '<image-content-ocr empty="true" />'
+def chunks(text):
+    """Prefer paragraph and line boundaries. Always advance, even with overlap."""
+    start = 0
+    result = []
+    while start < len(text):
+        end = min(start + CHUNK_MAX, len(text))
+        if end < len(text):
+            for separator in ("\n## ", "\n### ", "\n\n", "\n|", "\n", ". ", " "):
+                pos = text.rfind(separator, start + CHUNK_MAX * 3 // 4, end)
+                if pos >= 0:
+                    end = pos + (1 if separator == ". " else 0)
+                    break
+        piece = text[start:end].strip()
+        if piece:
+            result.append({"text": piece})
+        if end == len(text):
+            break
+        start = end - CHUNK_OVERLAP
+    return result
 
 
-def reparent_picture_texts(doc: DoclingDocument) -> int:
-    """Workaround for docling#2345: text OCR'd inside PictureItems is stripped
-    from markdown export. Reparent those text items to the document body and
-    wrap each image's OCR block with explicit markers so the RAG LLM can tell
-    the content originated from an image. Returns count of items moved."""
-    image_texts: dict[str, list] = {}
-    for t in doc.texts:
-        parent = getattr(t, "parent", None)
-        if parent and parent.cref and parent.cref.startswith("#/pictures"):
-            image_texts.setdefault(parent.cref, []).append(t)
-            t.parent.cref = "#/body"
+async def extract(raw, suffix):
+    if suffix not in EXTENSIONS:
+        raise RecordError("Unsupported document type")
+    # A seekable, anonymous file avoids copying a large PDF through a pipe.
+    with tempfile.TemporaryFile() as document:
+        document.write(raw)
+        document.seek(0)
+        return await run_worker(document, suffix)
 
-    if not image_texts:
-        return 0
 
-    moved = 0
-    pic_items = [i for i, _ in doc.iterate_items() if isinstance(i, PictureItem)]
-    for item in pic_items:
-        ref = item.get_ref()
+async def run_worker(document, suffix):
+    # Keep the application secret, request fields and user-supplied paths out of the child.
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-I",
+        "-B",
+        str(DOCUMENTS),
+        suffix,
+        env={
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "LANG": "C.UTF-8",
+            "TESSDATA_PREFIX": str(TESSDATA),
+            "OMP_THREAD_LIMIT": "1",
+        },
+        stdin=document,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        output, _ = await proc.communicate()
+    finally:
+        # A timed-out worker may still have a running Tesseract child.
+        if proc.returncode != 0:
+            with suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            await proc.wait()
+    if proc.returncode:
+        reason = {
+            2: "Invalid or unsupported document",
+            3: "Document exceeds processing limits",
+            4: "OCR timed out",
+        }.get(proc.returncode, "Document processing failed")
+        raise RecordError(reason)
+    return output.decode("utf-8")
+
+
+async def process(batch, deadline):
+    result = []
+    remaining = MAX_RESULT
+    loop = asyncio.get_running_loop()
+    for record in batch.values:
+        item = {"recordId": record.recordId, "data": {"chunks": []}, "errors": [], "warnings": []}
         try:
-            idx = doc.body.children.index(ref)
-        except ValueError:
-            continue
-
-        texts = image_texts.get(item.self_ref, [])
-        item.children = []
-
-        if texts:
-            first, last = texts[0], texts[-1]
-            first.text = f"\n\n{IMAGE_BEGIN_MARKER}\n\n{first.text or ''}"
-            last.text = f"{last.text or ''}\n\n{IMAGE_END_MARKER}\n\n"
-            for st in texts:
-                doc.body.children.insert(idx, st.get_ref())
-                idx += 1
-                moved += 1
-            doc.body.children.remove(ref)
-    return moved
-
-
-def annotate_image_placeholders(markdown: str) -> str:
-    """Replace docling's raw image placeholders with an LLM-legible marker."""
-    return markdown.replace("<!-- image -->", IMAGE_EMPTY_MARKER)
-
-
-async def process_document_via_docling(
-    client: httpx.AsyncClient,
-    file_bytes: bytes,
-    file_name: str,
-    fast_mode: bool = False,
-) -> str:
-    """Send document to Docling. Uses fast OCR settings for large documents."""
-    file_size_mb = len(file_bytes) / (1024 * 1024)
-    logger.info(
-        f"Preparing Docling request | File: {file_name} | Size: {file_size_mb:.2f} MB | Fast: {fast_mode}"
-    )
-
-    b64_string = base64.b64encode(file_bytes).decode("utf-8")
-
-    if fast_mode:
-        options = {
-            "do_ocr": True,
-            "ocr_engine": "tesseract",
-            "ocr_lang": ["deu", "eng"],
-            "do_table_structure": True,
-            "table_mode": "fast",
-            "image_export_mode": "placeholder",
-            "to_formats": ["md", "json"],
-        }
-    else:
-        options = {
-            "do_ocr": True,
-            "ocr_engine": "tesseract",
-            "ocr_lang": ["deu", "eng"],
-            "do_table_structure": True,
-            "table_mode": "accurate",
-            "image_export_mode": "placeholder",
-            "to_formats": ["md", "json"],
-        }
-
-    payload = {
-        "options": options,
-        "target": {"kind": "inbody"},
-        "sources": [
-            {"kind": "file", "base64_string": b64_string, "filename": file_name}
-        ],
-    }
-
-    # Free memory immediately before awaiting HTTP request
-    del file_bytes
-    del b64_string
-
-    headers = {"Content-Type": "application/json"}
-    if DOCLING_API_KEY:
-        headers["X-Api-Key"] = DOCLING_API_KEY
-
-    t0 = time.monotonic()
-    logger.info(
-        f"Sending to Docling | URL: {DOCLING_URL}/v1/convert/source | File: {file_name}"
-    )
-
-    try:
-        response = await client.post(
-            f"{DOCLING_URL}/v1/convert/source",
-            json=payload,
-            headers=headers,
-        )
-    except httpx.ConnectError as e:
-        logger.error(f"Docling connection failed | URL: {DOCLING_URL} | Error: {e}")
-        raise
-    except httpx.TimeoutException as e:
-        elapsed = time.monotonic() - t0
-        logger.error(
-            f"Docling timeout after {elapsed:.1f}s | File: {file_name} | Error: {e}"
-        )
-        raise
-
-    elapsed = time.monotonic() - t0
-    logger.info(
-        f"Docling responded | Status: {response.status_code} | Time: {elapsed:.1f}s | File: {file_name}"
-    )
-
-    response.raise_for_status()
-    result_json = response.json()
-
-    # Cleanup response payload string to save memory
-    del payload
-
-    doc = result_json.get("document", {})
-    plain_md = (
-        doc.get("md_content")
-        or doc.get("markdown_content")
-        or doc.get("markdown")
-        or ""
-    ).strip()
-
-    json_doc = doc.get("json_content")
-    markdown = plain_md
-    if json_doc is not None:
-        try:
-            if isinstance(json_doc, str):
-                dd = DoclingDocument.model_validate_json(json_doc)
-            else:
-                dd = DoclingDocument.model_validate(json_doc)
-            moved = reparent_picture_texts(dd)
-            if moved > 0:
-                markdown = dd.export_to_markdown(escape_html=False).strip()
-                logger.info(
-                    f"Reparented {moved} picture-child texts | File: {file_name} | "
-                    f"plain_chars={len(plain_md)} fixed_chars={len(markdown)}"
-                )
-            del dd
-        except Exception as e:
-            logger.warning(
-                f"Reparent pass failed, using plain MD | File: {file_name} | "
-                f"Error: {type(e).__name__}: {e}"
+            raw = decode_document(record.data)
+            name = record.data.get("file_name") or (
+                "document.pdf" if raw.startswith(b"%PDF-") else ""
             )
+            if not isinstance(name, str) or len(name) > 1024:
+                raise RecordError("Missing or invalid filename")
+            if loop.time() >= deadline:
+                raise TimeoutError
+            async with asyncio.timeout_at(deadline):
+                text = await extract(raw, Path(name).suffix.lower())
+            if len(text) > remaining:
+                raise RecordError("Batch exceeds the output limit")
+            remaining -= len(text)
+            item["data"]["chunks"] = chunks(text)
+            if not item["data"]["chunks"]:
+                item["warnings"].append({"message": "No text recognized"})
+        except RecordError as exc:
+            item["errors"].append({"message": str(exc)})
+        except TimeoutError:
+            item["errors"].append({"message": "Document processing timed out"})
+        except OSError, UnicodeError:
+            item["errors"].append({"message": "Document processing failed"})
+        result.append(item)
+    return {"values": result}
 
-    markdown = annotate_image_placeholders(markdown)
 
-    logger.info(f"Extracted markdown | Chars: {len(markdown):,} | File: {file_name}")
-
-    del result_json
-    del doc
-
-    return markdown
-
-
-# ====================== FASTAPI FOR PROD (AZURE) ======================
 @asynccontextmanager
-async def lifespan(app: FastAPI):
-    # Initialize persistent client for connection pooling
-    app.state.http_client = httpx.AsyncClient(timeout=DOCLING_TIMEOUT)
+async def lifespan(app):
+    key = os.environ.get("WRAPPER_SECRET", "")
+    if not re.fullmatch(r"[!-~]{32,256}", key):
+        raise RuntimeError(
+            "Configure a random WRAPPER_SECRET of 32 to 256 printable ASCII characters"
+        )
+    validate_config()
+    app.state.key = key.encode()
+    app.state.available = 2
     yield
-    await app.state.http_client.aclose()
 
 
-app = FastAPI(title="Azure AI Search Docling Wrapper", lifespan=lifespan)
+app = FastAPI(
+    lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False
+)
 
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "env": ENV}
+    return {"status": "ok", "env": os.getenv("ENV", "prod")}
 
 
-@app.post("/azure-search/docling", response_model=AzureSkillResponse)
-async def azure_search_docling(
-    request: AzureSkillRequest,
-    x_api_key: Optional[str] = Header(None, alias="x-api-key"),
-):
-    # Log incoming request details
-    api_key_status = "present" if x_api_key else "missing"
-    api_key_match = (
-        "valid"
-        if (WRAPPER_SECRET and x_api_key == WRAPPER_SECRET)
-        else ("no-secret-configured" if not WRAPPER_SECRET else "invalid")
-    )
-    record_count = len(request.values)
-    record_summaries = []
-    for r in request.values:
-        data_keys = list(r.data.keys())
-        file_data_size = None
-        fd = r.data.get("file_data")
-        if isinstance(fd, str):
-            file_data_size = f"{len(fd) / 1024:.0f}KB"
-        elif isinstance(fd, dict):
-            content = fd.get("$content", fd.get("data", fd.get("content", "")))
-            if isinstance(content, str):
-                file_data_size = f"{len(content) / 1024:.0f}KB"
-        record_summaries.append(
-            f"id={r.recordId} keys={data_keys} file_data={file_data_size or 'N/A'}"
-        )
-    logger.info(
-        f"REQUEST IN | Records: {record_count} | API-Key: {api_key_status}/{api_key_match} | {'; '.join(record_summaries)}"
-    )
-
-    if ENV == "dev":
-        logger.warning("Received API request while in DEV mode.")
-
-    if WRAPPER_SECRET and x_api_key != WRAPPER_SECRET:
-        logger.warning(
-            f"AUTH REJECTED | API-Key: {api_key_status} | Match: {api_key_match}"
-        )
-        raise HTTPException(status_code=401, detail="Unauthorized")
-
-    client: httpx.AsyncClient = app.state.http_client
-
-    async def process_record(record: AzureSkillRecord) -> Dict[str, Any]:
-        record_id = record.recordId
-        data = record.data
-        try:
-            file_name = data.get("file_name", "document.bin")
-            path = data.get("path", "")
-
-            logger.info(f"Processing recordId: {record_id} | File: {file_name}")
-
-            file_bytes = extract_file_bytes(data.get("file_data"))
-            data.pop("file_data", None)
-
-            fast_mode = False
-            if file_name.lower().endswith(".pdf"):
-                page_count = get_pdf_page_count(file_bytes)
-                fast_mode = page_count > FAST_OCR_PAGE_THRESHOLD
-                logger.info(f"PDF pages: {page_count} | Fast mode: {fast_mode}")
-
-            if fast_mode:
-                markdown = extract_text_with_pypdf(file_bytes, file_name)
-            else:
-                markdown = await process_document_via_docling(
-                    client, file_bytes, file_name, fast_mode=False
-                )
-
-            metadata = {"file_name": file_name, "path": path}
-            chunks = chunk_markdown_with_langchain(markdown, metadata)
-            del markdown
-
-            return {
-                "recordId": record_id,
-                "data": {"chunks": chunks},
-                "errors": [],
-                "warnings": [] if chunks else [{"message": "No chunks generated."}],
-            }
-        except Exception as e:
-            logger.error(f"Failed recordId={record_id}: {str(e)}")
-            return {
-                "recordId": record_id,
-                "data": {"chunks": []},
-                "errors": [{"message": str(e)}],
-                "warnings": [],
-            }
-        finally:
-            gc.collect()
-
+async def read_batch(request: Request):
+    # Authenticate before any parsing, including malformed JSON and chunked uploads.
+    mime = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if mime != "application/json" or "content-encoding" in request.headers:
+        raise HTTPException(415, "Expected uncompressed JSON")
+    body = bytearray()
     try:
-        results = await asyncio.gather(*[process_record(r) for r in request.values])
-    except Exception as e:
-        logger.error(f"Batch processing failed: {e}")
-        results = [
-            {
-                "recordId": r.recordId,
-                "data": {"chunks": []},
-                "errors": [{"message": f"Batch error: {str(e)}"}],
-                "warnings": None,
-            }
-            for r in request.values
-        ]
-    # Log response summary
-    response_values = list(results)
-    for rv in response_values:
-        rid = rv.get("recordId", "?")
-        chunks = rv.get("data", {}).get("chunks", [])
-        errors = rv.get("errors") or []
-        warnings = rv.get("warnings") or []
-        logger.info(
-            f"RESPONSE OUT | recordId={rid} | chunks={len(chunks)} | errors={len(errors)} | warnings={len(warnings)}"
-        )
-        if errors:
-            logger.warning(
-                f"RESPONSE ERRORS | recordId={rid} | {[e.get('message', '') for e in errors]}"
+        async with asyncio.timeout(90):
+            async for part in request.stream():
+                if len(body) + len(part) > MAX_BODY:
+                    raise HTTPException(413, "Request too large")
+                body.extend(part)
+        return Batch.model_validate_json(body, strict=True)
+    except TimeoutError:
+        raise HTTPException(408, "Request timed out") from None
+    except ValidationError:
+        raise HTTPException(422, "Invalid Azure skill request") from None
+
+
+@app.post("/azure-search/docling")  # Preserve the URL configured in Azure AI Search.
+async def skill(request: Request):
+    keys = request.headers.getlist("x-api-key")
+    if len(keys) != 1 or not secrets.compare_digest(keys[0].encode("latin-1"), app.state.key):
+        raise HTTPException(401, "Unauthorized")
+    size = request.headers.get("content-length")
+    if size and (not size.isdecimal() or len(size) > 10 or int(size) > MAX_BODY):
+        raise HTTPException(413, "Request too large")
+    # Normal Azure requests can run in pairs. Reserve both slots for large or streamed bodies.
+    slots = 1 if size and int(size) <= 24 * 1024**2 else 2
+    if slots > app.state.available:
+        raise HTTPException(429, "Busy", headers={"Retry-After": "5"})
+    app.state.available -= slots
+    try:
+        deadline = asyncio.get_running_loop().time() + 215
+        return await process(await read_batch(request), deadline)
+    finally:
+        app.state.available += slots
+
+
+async def batch_files():
+    """Explicit local mode. It never starts an HTTP server."""
+    validate_config()
+    src = Path(os.getenv("INPUT_DIR", "/data/docs/in"))
+    dest = Path(os.getenv("OUTPUT_DIR", "/data/docs/out"))
+    dest.mkdir(parents=True, exist_ok=True)
+    failed = 0
+    for path in sorted(src.iterdir()):
+        if path.is_symlink() or not path.is_file() or path.suffix.lower() not in EXTENSIONS:
+            continue
+        try:
+            with path.open("rb") as stream:
+                raw = stream.read(MAX_FILE + 1)
+            if not 0 < len(raw) <= MAX_FILE:
+                raise RecordError("Invalid document size")
+            async with asyncio.timeout(200):
+                text = await extract(raw, path.suffix.lower())
+            (dest / f"{path.stem}.md").write_text(text, encoding="utf-8")
+            (dest / f"{path.stem}.chunks.json").write_text(
+                json.dumps(chunks(text), ensure_ascii=False), encoding="utf-8"
             )
-
-    return AzureSkillResponse(values=response_values)
-
-
-# ====================== DEV MODE BATCH TEST ======================
-async def dev_batch_test():
-    """Runs the directory batch test without FastAPI."""
-    logger.info("=== Docling Batch Test Mode (DEV) ===")
-    logger.info(f"Input dir : {INPUT_DIR}")
-    logger.info(f"Output dir: {OUTPUT_DIR}")
-    logger.info(f"Docling URL: {DOCLING_URL}")
-
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-    files = [
-        f
-        for f in INPUT_DIR.iterdir()
-        if f.is_file() and f.suffix.lower() in SUPPORTED_EXT
-    ]
-    if not files:
-        logger.warning(f"No supported files found in {INPUT_DIR}")
-        return
-
-    logger.info(f"Found {len(files)} files. Starting processing...")
-    success_count = 0
-
-    async with httpx.AsyncClient(timeout=DOCLING_TIMEOUT) as client:
-        for file_path in sorted(files):
-            output_md = OUTPUT_DIR / f"{file_path.stem}.md"
-            if output_md.exists():
-                logger.info(f"Overwriting: {file_path.name}")
-
-            try:
-                with open(file_path, "rb") as f:
-                    file_bytes = f.read()
-
-                # Use fast mode for large PDFs
-                fast_mode = False
-                if file_path.suffix.lower() == ".pdf":
-                    page_count = get_pdf_page_count(file_bytes)
-                    fast_mode = page_count > FAST_OCR_PAGE_THRESHOLD
-                    logger.info(f"PDF pages: {page_count} | Fast mode: {fast_mode}")
-
-                if fast_mode:
-                    markdown = extract_text_with_pypdf(file_bytes, file_path.name)
-                else:
-                    markdown = await process_document_via_docling(
-                        client, file_bytes, file_path.name, fast_mode=False
-                    )
-
-                # Save Raw Markdown
-                output_md.write_text(markdown, encoding="utf-8")
-
-                # Create sample chunks and dump for Dev review
-                metadata = {
-                    "file_name": file_path.name,
-                    "path": f"/data/docs/in/{file_path.name}",
-                }
-                chunks = chunk_markdown_with_langchain(markdown, metadata)
-
-                chunks_json_path = OUTPUT_DIR / f"{file_path.stem}.chunks.json"
-                chunks_json_path.write_text(
-                    json.dumps(chunks, indent=2), encoding="utf-8"
-                )
-
-                logger.info(
-                    f"✓ Saved: {output_md.name} ({len(markdown):,} chars) -> {len(chunks)} chunks"
-                )
-                success_count += 1
-
-            except Exception as e:
-                logger.error(f"✗ Failed {file_path.name}: {e}")
-            finally:
-                gc.collect()
-
-    logger.info(f"=== Batch finished === {success_count}/{len(files)} files succeeded")
+        except OSError, RecordError, TimeoutError:
+            failed += 1
+    return int(bool(failed))
 
 
-# ====================== ENTRY POINT ======================
 if __name__ == "__main__":
-    if ENV == "dev":
-        import asyncio
+    if sys.argv[1:] == ["--batch"] or os.getenv("ENV") == "dev":
+        sys.exit(asyncio.run(batch_files()))
+    import uvicorn
 
-        asyncio.run(dev_batch_test())
-    else:
-        import uvicorn
-
-        logger.info("Starting FastAPI Production Server...")
-        uvicorn.run("main:app", host="0.0.0.0", port=8000, workers=1, log_level="info")
+    uvicorn.run(
+        app,
+        host="0.0.0.0",
+        port=8000,
+        workers=1,
+        access_log=False,
+        proxy_headers=False,
+        server_header=False,
+        limit_concurrency=24,
+    )

@@ -1,32 +1,28 @@
 services:
   wrapper:
     build: .
-    env_file:
-      - .env
     environment:
-      - ENV=${ENV:-prod}
-      - WRAPPER_SECRET=${WRAPPER_SECRET:?}
-      - DOCLING_URL=${DOCLING_URL:-http://docling:5001}
-      - DOCLING_API_KEY=${DOCLING_API_KEY:-}
-      - DOCLING_TIMEOUT=${DOCLING_TIMEOUT:-600}
-      - CHUNK_TARGET=${CHUNK_TARGET:-1000}
-      - CHUNK_MAX=${CHUNK_MAX:-1000}
-      - CHUNK_OVERLAP=${CHUNK_OVERLAP:-200}
-    labels:
-      - traefik.enable=true
-      - "traefik.http.routers.wrapper.rule=Host(`azureorc.hyperioncode.de`)"
-      - traefik.http.routers.wrapper.entryPoints=https
-      - traefik.http.routers.wrapper.tls=true
-      - traefik.http.services.wrapper.loadbalancer.server.port=8000
-    healthcheck:
-      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\" || exit 1"]
-      interval: 30s
-      timeout: 10s
-      retries: 5
-      start_period: 30s
+      ENV: prod
+      WRAPPER_SECRET: ${WRAPPER_SECRET:?Set WRAPPER_SECRET}
+      CHUNK_MAX: ${CHUNK_MAX:-2000}
+      CHUNK_OVERLAP: ${CHUNK_OVERLAP:-500}
+    expose: ["8000"]
     restart: unless-stopped
-    deploy:
-      resources:
-        limits:
-          cpus: "4"
-          memory: 2G
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=240m,noexec,nosuid,nodev
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 1280m
+    cpus: 2
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+networks:
+  default:
+    internal: true
