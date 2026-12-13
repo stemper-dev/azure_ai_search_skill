@@ -1,15 +1,16 @@
 [project]
 name = "custom-rag"
-version = "0.1.0"
-description = "Docling wrapper for Azure AI Search and local dev batch testing"
-requires-python = ">=3.12"
+version = "0.2.0"
+description = "Azure AI Search document extraction and native Tesseract OCR"
+requires-python = ">=3.15"
 dependencies = [
-    "fastapi>=0.135.3",
-    "uvicorn[standard]>=0.44.0",
-    "httpx>=0.28.1",
-    "pydantic>=2.13.1",
-    "python-multipart>=0.0.26",
-    "langchain-text-splitters>=1.1.1",
-    "pypdf>=5.4.0",
-    "docling-core>=2.74.0",
+    "fastapi==0.168.0",
+    "pydantic==2.14.4",
+    "uvicorn==0.56.0",
+    "pypdfium2==5.15.2",
+    "pillow==13.0.0",
+    "defusedxml==0.7.1",
 ]
+
+[tool.ruff]
+line-length = 100
