@@ -1,6 +1,8 @@
 services:
   wrapper:
     build: .
+    labels:
+      - "coolify.traefik.middlewares=suite030-ocr-azure-search@file"
     environment:
       ENV: prod
       WRAPPER_SECRET: ${WRAPPER_SECRET:?Set WRAPPER_SECRET}
